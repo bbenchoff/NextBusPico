@@ -160,7 +160,7 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("EPD image test");
-  Serial.println(">>> BUILD CHECK: inline-watchdog + immediate-fetch (rev C) <<<");
+  Serial.println(">>> BUILD CHECK: BOM-optional-parse (rev D) <<<");
 
   // Arm the watchdog up front. lastDisplayUpdate is still 0, so petWatchdog()
   // stays in its boot grace window until the first real frame sets the clock.
@@ -577,19 +577,25 @@ void parseAndFormatBusArrivals(const String& jsonData) {
   // Clear existing data for the current stop code
   stopCodeDataArray[currentStopCodeIndex].arrivalCount = 0;
 
-  // The first characters I'm getting are 0xEF 0xBB 0xBF, a byte order mark.
-  //I need to delete those before deserializing.
-  String cleanJsonData = jsonData.substring(3); 
+  // 511.org used to prefix the JSON with a UTF-8 byte order mark (0xEF 0xBB
+  // 0xBF), then stopped sending it around Aug 2026. Strip it only if present —
+  // blindly cutting 3 chars mangles the JSON when there's no BOM.
+  String cleanJsonData = jsonData;
+  if (cleanJsonData.length() >= 3 &&
+      (uint8_t)cleanJsonData[0] == 0xEF &&
+      (uint8_t)cleanJsonData[1] == 0xBB &&
+      (uint8_t)cleanJsonData[2] == 0xBF) {
+    cleanJsonData = cleanJsonData.substring(3);
+  }
 
   DynamicJsonDocument doc(40000);
 
   DeserializationError error = deserializeJson(doc, cleanJsonData);
 
   if (error) {
-    #ifdef DEBUG_MODE
+    // Always report this: a silent parse failure looks like a dead display.
     Serial.print(F("deserializeJson() failed: "));
     Serial.println(error.f_str());
-    #endif
     return;
   }
 
