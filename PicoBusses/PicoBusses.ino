@@ -136,6 +136,24 @@ inline void startDisplayWatchdog() {
 #endif
 }
 
+// ---- SSL certificate clock --------------------------------------------------
+// SSLClient/BearSSL checks the server cert's validity window against a fixed
+// timestamp that defaults to the sketch's *compile time*. When 511.org rotates
+// to a cert issued after the last compile, every handshake fails with
+// "Certificate is expired or not yet valid". So: grab real UTC time from NTP
+// once at boot, let TimeLib keep it ticking (the API's ResponseTimestamp also
+// re-syncs it every fetch), and push it into BearSSL before each connect.
+WiFiUDP ntpUDP;
+NTPClient timeClient(ntpUDP, "pool.ntp.org");
+
+// Push current UTC time into BearSSL's validation clock. Days are counted in
+// a proleptic Gregorian calendar since Jan 1, 0 AD; day 719528 = 1970-01-01.
+void syncSslClock() {
+  if (timeStatus() == timeNotSet) return;  // no real time yet; compile-time fallback
+  time_t t = now();
+  client.setVerificationTime((uint32_t)(t / 86400UL) + 719528UL, (uint32_t)(t % 86400UL));
+}
+
 LineInfo lineInfoArray[10];
 int lineInfoCount = 0;
 
@@ -143,7 +161,7 @@ const int ROW_HEIGHT = 135;
 
 
 void printHexBuffer(const uint8_t* buffer, size_t length);
-void getData(void);
+void getData(String stopCode);
 void decompressGzippedData(const uint8_t *gzippedData, size_t gzippedDataSize);
 uint32_t getUncompressedLength(const uint8_t* data, size_t dataSize);
 void parseAndFormatBusArrivals(const String& jsonData);
@@ -231,6 +249,21 @@ void setup() {
   if (!connectToWiFiWithTimeout()) {
     resetDevice(); // Loop back to the beginning, we're fucked.
   }
+
+  // Get real UTC time before the first TLS handshake (see syncSslClock()).
+  timeClient.begin();
+  for (int i = 0; i < 5; i++) {
+    petWatchdog();
+    if (timeClient.forceUpdate()) {
+      setTime((time_t)timeClient.getEpochTime());
+      Serial.print("NTP time (UTC): ");
+      Serial.println(CurrentTimeToString(now()));
+      break;
+    }
+    Serial.println("NTP sync failed, retrying...");
+    delay(500);
+  }
+  timeClient.end();
 
   // Figure out the stop codes for all this shit
   for (int i = 0; i < sizeof(stopCodes)/sizeof(stopCodes[0]); i++) {
@@ -343,8 +376,8 @@ bool connectToWiFiWithTimeout() {
 String CurrentTimeToString(time_t time) {
     char timeString[20];
 
-    snprintf(timeString, sizeof(timeString), "%04d-%02d-%02d %02d:%02d:%02d", 
-             year(time), month(time), day(time), hour(time), minute(time));
+    snprintf(timeString, sizeof(timeString), "%04d-%02d-%02d %02d:%02d:%02d",
+             year(time), month(time), day(time), hour(time), minute(time), second(time));
 
     return String(timeString);
 }
@@ -401,6 +434,10 @@ void getData(String stopCode) {
     Serial.print(server);
     Serial.println(":443");
     #endif
+
+    // Keep BearSSL's cert-validation clock current (fixes "expired or not
+    // yet valid" after 511.org rotates certs).
+    syncSslClock();
 
     if (!client.connect(server, 443)) {
       Serial.println("Connection failed! Check server name, WiFi, or SSL.");
