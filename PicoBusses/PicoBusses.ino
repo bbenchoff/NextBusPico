@@ -178,7 +178,7 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("EPD image test");
-  Serial.println(">>> BUILD CHECK: BOM-optional-parse (rev D) <<<");
+  Serial.println(">>> BUILD CHECK: WiFi-join-retry (rev E) <<<");
 
   // Arm the watchdog up front. lastDisplayUpdate is still 0, so petWatchdog()
   // stays in its boot grace window until the first real frame sets the clock.
@@ -347,13 +347,22 @@ void resetDevice() {
 bool connectToWiFiWithTimeout() {
   Serial.print("Connecting to WiFi");
   
+  // Because WiFi.mode() is called, arduino-pico's WiFi.begin() is non-blocking
+  // (ESP-compat): it kicks off ONE join and returns. If that join fails (AP busy,
+  // missed beacon, DHCP hiccup) the driver never tries again on its own, so just
+  // polling WiFi.status() would spin for the whole 3 minutes. Re-issue begin()
+  // whenever an attempt has failed or gone stale.
   WiFi.mode(WIFI_STA);
-  WiFi.begin(ssid, password);
-  
+  WiFi.setTimeout(8000);  // cap begin()'s internal join loop below WDT_TIMEOUT_MS
+
   // Try to connect for 3 minutes (180 seconds)
-  const unsigned long timeout = 180000; // 3 minutes in milliseconds
+  const unsigned long timeout = 180000;        // 3 minutes in milliseconds
+  const unsigned long attemptWindow = 15000;   // give each join this long to get an IP
+  const unsigned long failRetryDelay = 3000;   // retry sooner if the driver reports a hard failure
   unsigned long startTime = millis();
-  
+  unsigned long attemptStart = 0;
+  int attempt = 0;
+
   while (WiFi.status() != WL_CONNECTED) {
     petWatchdog();
     // Check if timed out
@@ -361,7 +370,25 @@ bool connectToWiFiWithTimeout() {
       Serial.println("\nWiFi connection timed out after 3 minutes!");
       return false;
     }
-    
+
+    int st = WiFi.status();
+    unsigned long sinceAttempt = millis() - attemptStart;
+    bool hardFail = (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL || st == WL_IDLE_STATUS);
+    if (attempt == 0 || sinceAttempt > attemptWindow || (hardFail && sinceAttempt > failRetryDelay)) {
+      attempt++;
+      if (attempt > 1) {
+        Serial.print("\nWiFi attempt ");
+        Serial.print(attempt);
+        Serial.print(" (last status ");
+        Serial.print(st);
+        Serial.print(")");
+      }
+      petWatchdog();
+      WiFi.begin(ssid, password);
+      petWatchdog();
+      attemptStart = millis();
+    }
+
     delay(500);
     Serial.print(".");
   }
